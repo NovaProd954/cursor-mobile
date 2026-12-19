@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Hybrid Cursor</string>
+    <string name="service_description">Draws the custom mouse cursor over the screen and passes mouse and touch input through to the app underneath. Press volume up and volume down together to stop it.</string>
+</resources>

@@ -1,0 +1,18 @@
+[package]
+name = "cursorcore"
+version = "0.1.0"
+edition = "2021"
+description = "Cursor sprite renderer and motion smoothing for the Hybrid Cursor Android app"
+
+[lib]
+name = "cursorcore"
+crate-type = ["cdylib", "rlib"]
+
+# No dependencies on purpose: builds offline and stays tiny.
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
