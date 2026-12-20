@@ -2,6 +2,7 @@ package com.nova.cursor
 
 import android.content.Context
 import android.content.SharedPreferences
+import java.security.SecureRandom
 
 object Prefs {
     private fun sp(c: Context): SharedPreferences =
@@ -18,4 +19,28 @@ object Prefs {
 
     fun smooth(c: Context) = sp(c).getBoolean("smooth", true)
     fun setSmooth(c: Context, v: Boolean) = sp(c).edit().putBoolean("smooth", v).apply()
+
+    /** Loopback port of our input server; random on first use, then kept. */
+    fun serverPort(c: Context): Int {
+        val s = sp(c)
+        var p = s.getInt("server_port", 0)
+        if (p == 0) {
+            p = 20000 + SecureRandom().nextInt(40000)
+            s.edit().putInt("server_port", p).apply()
+        }
+        return p
+    }
+
+    /** Shared secret between the app and its input server; random on first use, then kept. */
+    fun serverToken(c: Context): String {
+        val s = sp(c)
+        var t = s.getString("server_token", null)
+        if (t == null) {
+            val b = ByteArray(24)
+            SecureRandom().nextBytes(b)
+            t = b.joinToString("") { "%02x".format(it) }
+            s.edit().putString("server_token", t).apply()
+        }
+        return t
+    }
 }

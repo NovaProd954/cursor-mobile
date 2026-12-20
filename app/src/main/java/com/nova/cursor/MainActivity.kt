@@ -11,36 +11,34 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import android.text.InputType
 import android.view.ViewGroup
 import android.widget.Button
 import android.widget.CheckBox
+import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.TextView
-import rikka.shizuku.Shizuku
 
 /** Deliberately plain: default widgets, no styling. */
 class MainActivity : Activity() {
     private lateinit var toggle: Button
     private lateinit var info: TextView
     private lateinit var sizeLabel: TextView
-    private val ui = Handler(Looper.getMainLooper())
+    private lateinit var pairPort: EditText
+    private lateinit var pairCode: EditText
+    private lateinit var connectPort: EditText
+    private lateinit var setupText: TextView
 
-    private val onBinder = Shizuku.OnBinderReceivedListener {
-        runOnUiThread { CursorService.instance?.refresh(); if (::toggle.isInitialized) update() }
-    }
-    private val onDead = Shizuku.OnBinderDeadListener {
-        Injector.reset()
-        runOnUiThread { CursorService.instance?.refresh(); if (::toggle.isInitialized) update() }
-    }
-    private val onPermission = Shizuku.OnRequestPermissionResultListener { _, _ ->
-        runOnUiThread { CursorService.instance?.refresh(); if (::toggle.isInitialized) update() }
-    }
+    private val ui = Handler(Looper.getMainLooper())
+    private var pairDiscovery: AdbDiscovery? = null
+    private var connectDiscovery: AdbDiscovery? = null
 
     private val tick = object : Runnable {
         override fun run() {
             CursorService.instance?.refresh()
+            InputClient.tryConnectAsync(this@MainActivity)
             update()
             ui.postDelayed(this, 1000)
         }
@@ -58,6 +56,10 @@ class MainActivity : Activity() {
             text = t
             setOnClickListener { onClick() }
         }
+        fun numberField(h: String) = EditText(this).apply {
+            setHint(h)
+            inputType = InputType.TYPE_CLASS_NUMBER
+        }
 
         col.addView(label("Hybrid Cursor").apply { textSize = 22f; setTypeface(typeface, Typeface.BOLD) })
 
@@ -72,7 +74,7 @@ class MainActivity : Activity() {
         info = TextView(this).apply { typeface = Typeface.MONOSPACE }
         col.addView(info)
 
-        sizeLabel = label("")
+        sizeLabel = label("Size: ${Prefs.sizeDp(this)} dp")
         col.addView(sizeLabel)
         col.addView(SeekBar(this).apply {
             max = 80 // 16..96 dp
@@ -88,8 +90,6 @@ class MainActivity : Activity() {
                 }
             })
         })
-        sizeLabel.text = "Size: ${Prefs.sizeDp(this)} dp"
-
         col.addView(CheckBox(this).apply {
             text = "White outline"
             isChecked = Prefs.outline(this@MainActivity)
@@ -107,25 +107,37 @@ class MainActivity : Activity() {
             }
         })
 
+        col.addView(label("\nSetup").apply { setTypeface(typeface, Typeface.BOLD) })
         col.addView(button("1. Open accessibility settings") {
             startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
         })
-        col.addView(button("2. Ask Shizuku for permission") {
-            // Same flow as the official Shizuku-API demo.
+        col.addView(label(
+            "2. Connect to Wi-Fi (internet not needed). Open Developer options and turn on " +
+                "Wireless debugging. First time only: tap \"Pair device with pairing code\", then show this app " +
+                "next to it (split screen or floating window). The port fills in by itself; type the 6-digit code and tap Pair."
+        ))
+        col.addView(button("Open Developer options") {
             try {
-                when {
-                    !Shizuku.pingBinder() -> openShizuku()
-                    Shizuku.isPreV11() -> openShizuku()
-                    Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED -> {}
-                    Shizuku.shouldShowRequestPermissionRationale() -> openShizuku() // denied for good: grant it in Shizuku
-                    else -> Shizuku.requestPermission(1)
-                }
+                startActivity(Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS))
             } catch (_: Throwable) {
-                openShizuku()
+                startActivity(Intent(Settings.ACTION_SETTINGS))
             }
         })
-        col.addView(button("Open Shizuku app") { openShizuku() })
-        col.addView(label("Stop at any time: press volume up and volume down together."))
+        pairPort = numberField("Pairing port")
+        pairCode = numberField("Pairing code (6 digits)")
+        col.addView(pairPort)
+        col.addView(pairCode)
+        col.addView(button("Pair") { pair() })
+
+        col.addView(label("3. Every time after a reboot: with Wireless debugging on, tap the button below."))
+        connectPort = numberField("Connection port (shown under Wireless debugging)")
+        col.addView(connectPort)
+        col.addView(button("Connect and start input server") { startServer() })
+        col.addView(button("Stop input server") { Thread { InputClient.quit() }.start() })
+
+        setupText = label("")
+        col.addView(setupText)
+        col.addView(label("\nStop the cursor at any time: press volume up and volume down together."))
 
         setContentView(ScrollView(this).apply {
             addView(col, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
@@ -137,47 +149,73 @@ class MainActivity : Activity() {
             requestPermissions(arrayOf(Manifest.permission.BLUETOOTH_CONNECT), 1)
         }
         MouseTracker.start(this)
-
-        // Official Shizuku-API listeners (registered last: the sticky one fires at once).
-        Shizuku.addBinderReceivedListenerSticky(onBinder)
-        Shizuku.addBinderDeadListener(onDead)
-        Shizuku.addRequestPermissionResultListener(onPermission)
-    }
-
-    override fun onDestroy() {
-        Shizuku.removeBinderReceivedListener(onBinder)
-        Shizuku.removeBinderDeadListener(onDead)
-        Shizuku.removeRequestPermissionResultListener(onPermission)
-        super.onDestroy()
-    }
-
-    private fun openShizuku() {
-        val i = packageManager.getLaunchIntentForPackage("moe.shizuku.privileged.api")
-        if (i != null) startActivity(i)
     }
 
     override fun onResume() {
         super.onResume()
         CursorService.appInFront = true
         CursorService.instance?.refresh()
+        pairDiscovery = AdbDiscovery(this, "_adb-tls-pairing._tcp") { port ->
+            runOnUiThread { pairPort.setText(port.toString()) }
+        }.also { it.start() }
+        connectDiscovery = AdbDiscovery(this, "_adb-tls-connect._tcp") { port ->
+            runOnUiThread { connectPort.setText(port.toString()) }
+        }.also { it.start() }
         ui.post(tick)
     }
 
     override fun onPause() {
         ui.removeCallbacks(tick)
+        pairDiscovery?.stop()
+        connectDiscovery?.stop()
         CursorService.appInFront = false
         CursorService.instance?.refresh()
         super.onPause()
     }
 
-    private fun shizukuText(): String = try {
-        when {
-            !Shizuku.pingBinder() -> "not running"
-            Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED -> "running, permission granted"
-            else -> "running, permission needed"
+    private fun setup(msg: String) {
+        runOnUiThread { setupText.text = msg }
+    }
+
+    private fun pair() {
+        val port = pairPort.text.toString().trim().toIntOrNull()
+        val code = pairCode.text.toString().trim()
+        if (port == null || code.length != 6) {
+            setup("Enter the pairing port and the 6-digit code shown in the pairing dialog.")
+            return
         }
-    } catch (t: Throwable) {
-        "unavailable"
+        setup("Pairing...")
+        val app = applicationContext
+        Thread {
+            val msg = try {
+                if (AppAdb.get(app).pair("127.0.0.1", port, code)) {
+                    "Paired. Now tap \"Connect and start input server\"."
+                } else {
+                    "Pairing was refused. Check the code, and keep the pairing dialog open."
+                }
+            } catch (t: Throwable) {
+                "Pairing failed: ${t.javaClass.simpleName}: ${t.message}"
+            }
+            setup(msg)
+        }.start()
+    }
+
+    private fun startServer() {
+        val port = connectPort.text.toString().trim().toIntOrNull()
+        if (port == null) {
+            setup("Enter the connection port from the Wireless debugging screen.")
+            return
+        }
+        setup("Connecting and starting the input server...")
+        val app = applicationContext
+        Thread {
+            val msg = ServerLauncher.start(app, port)
+            setup(msg)
+            runOnUiThread {
+                CursorService.instance?.refresh()
+                update()
+            }
+        }.start()
     }
 
     private fun accessibilityOn(): Boolean {
@@ -190,7 +228,7 @@ class MainActivity : Activity() {
         toggle.text = if (Prefs.enabled(this)) "Custom cursor: ON (tap to turn off)" else "Custom cursor: OFF (tap to turn on)"
         info.text = buildString {
             appendLine("Accessibility service: " + if (accessibilityOn()) "enabled" else "NOT enabled")
-            appendLine("Shizuku: " + shizukuText())
+            appendLine("Input server: " + if (InputClient.ready) "running" else InputClient.statusText)
             appendLine("Mouse: " + (MouseTracker.mouseName ?: "none detected"))
             appendLine("Bluetooth: " + MouseTracker.bluetoothText)
             append("Cursor: " + CursorService.status)

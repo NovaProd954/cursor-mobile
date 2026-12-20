@@ -4,20 +4,21 @@ import android.accessibilityservice.AccessibilityService
 import android.graphics.PixelFormat
 import android.graphics.Rect
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityWindowInfo
-import rikka.shizuku.Shizuku
 
 /**
  * Hosts the overlay. While active, the overlay sits on top of everything, hides the system
  * pointer and draws our cursor. Every mouse/touch event it receives is re-injected (through
- * Shizuku) into the topmost app window under the pointer, so apps keep working normally.
+ * our own input server) into the topmost app window under the pointer, so apps keep working normally.
  *
- * Safety: the overlay is only shown when enabled + a mouse is connected + Shizuku works + the
+ * Safety: the overlay is only shown when enabled + a mouse is connected + the input server is running + the
  * Hybrid Cursor app itself is not in front. Volume up + volume down together stops it.
  */
 class CursorService : AccessibilityService() {
@@ -45,10 +46,12 @@ class CursorService : AccessibilityService() {
     private val sent = ArrayDeque<Long>()
     private val volDown = BooleanArray(2)
 
-    // Official Shizuku-API listener: drop the overlay the moment Shizuku goes away.
-    private val binderDead = Shizuku.OnBinderDeadListener {
-        Injector.reset()
-        refresh()
+    private val handler = Handler(Looper.getMainLooper())
+    private val tick = object : Runnable {
+        override fun run() {
+            refresh()
+            handler.postDelayed(this, 2000)
+        }
     }
 
     override fun onServiceConnected() {
@@ -56,8 +59,8 @@ class CursorService : AccessibilityService() {
         wm = getSystemService(WINDOW_SERVICE) as WindowManager
         MouseTracker.onMouseChanged = { refresh() }
         MouseTracker.start(this)
-        Shizuku.addBinderDeadListener(binderDead)
         refresh()
+        handler.postDelayed(tick, 2000)
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent) {
@@ -71,7 +74,7 @@ class CursorService : AccessibilityService() {
     override fun onInterrupt() {}
 
     override fun onUnbind(intent: android.content.Intent?): Boolean {
-        Shizuku.removeBinderDeadListener(binderDead)
+        handler.removeCallbacks(tick)
         removeOverlay()
         instance = null
         status = "service not running"
@@ -87,7 +90,12 @@ class CursorService : AccessibilityService() {
         stopped?.let { removeOverlay(); status = it; return }
         if (MouseTracker.mouseName == null) { removeOverlay(); status = "waiting for a mouse"; return }
         if (appInFront) { removeOverlay(); status = "paused while this app is open"; return }
-        if (!Injector.prepare()) { removeOverlay(); status = "needs Shizuku: ${Injector.statusText}"; return }
+        if (!InputClient.ready) {
+            InputClient.tryConnectAsync(this)
+            removeOverlay()
+            status = "needs the input server (${InputClient.statusText})"
+            return
+        }
         addOverlay()
         status = "ACTIVE"
     }
@@ -194,10 +202,14 @@ class CursorService : AccessibilityService() {
         if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL) gestureActive = false
         if (uid < 0) return
 
+        if (!InputClient.ready) {
+            refresh()
+            return
+        }
         val copy = MotionEvent.obtain(e)
         sent.addLast(sig(copy))
         if (sent.size > 32) sent.removeFirst()
-        val ok = Injector.inject(copy, uid)
+        val ok = InputClient.inject(copy, uid)
         copy.recycle()
         if (ok) {
             failures = 0
