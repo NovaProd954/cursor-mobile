@@ -3,10 +3,17 @@ name: Build APK
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - ".github/workflows/inspect-libs.yml"
   workflow_dispatch:
 
 permissions:
   contents: write
+
+# One build at a time, so two pushes cannot race on the "latest" release.
+concurrency:
+  group: build-apk
+  cancel-in-progress: false
 
 jobs:
   apk:

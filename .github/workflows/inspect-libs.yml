@@ -44,9 +44,9 @@ jobs:
             grep -rl 'Stream closed' x$d 2>/dev/null || true
           done
           CP=$(ls -d $PWD/a*/classes.jar | tr '\n' ':')
-          for c in AdbInputStream AdbStream AdbOutputStream; do
+          echo "=================== fields/methods of AbsAdbConnectionManager"
+          javap -p -cp "$CP" io.github.muntashirakon.adb.AbsAdbConnectionManager 2>&1 || true
+          for c in 'AdbProtocol$Message' AdbConnection; do
             echo "=================== javap -c -p $c"
-            javap -c -p -constants -cp "$CP" io.github.muntashirakon.adb.$c 2>&1 || true
+            javap -c -p -constants -cp "$CP" "io.github.muntashirakon.adb.$c" 2>&1 || true
           done
-          echo "=================== javap -c -p AbsAdbConnectionManager (openStream/connect)"
-          javap -c -p -cp "$CP" io.github.muntashirakon.adb.AbsAdbConnectionManager 2>&1 | grep -n -A60 'openStream\|public boolean connect(java.lang.String, int)' | head -250 || true
