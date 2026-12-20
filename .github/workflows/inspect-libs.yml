@@ -41,7 +41,7 @@ jobs:
           for d in a*; do
             [ -f $d/classes.jar ] || continue
             mkdir -p x$d && (cd x$d && unzip -qo ../$d/classes.jar)
-            grep -rl 'Stream closed' x$d 2>/dev/null
+            grep -rl 'Stream closed' x$d 2>/dev/null || true
           done
           CP=$(ls -d $PWD/a*/classes.jar | tr '\n' ':')
           for c in AdbInputStream AdbStream AdbOutputStream; do
