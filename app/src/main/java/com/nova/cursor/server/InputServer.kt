@@ -30,6 +30,7 @@ object InputServer {
     private lateinit var injectMethod: Method
     private var withTarget = false
     private var setDisplay: Method? = null
+    private var setActionButton: Method? = null
 
     // State of the connection being served.
     private var gestureOn = false
@@ -60,7 +61,7 @@ object InputServer {
             exitProcess(2)
         }
         println("listening on 127.0.0.1:$port as uid ${Process.myUid()} (injector: " +
-            "${if (withTarget) "injectInputEventToTarget" else "injectInputEvent"}, setDisplayId: ${setDisplay != null})")
+            "${if (withTarget) "injectInputEventToTarget" else "injectInputEvent"}, setDisplayId: ${setDisplay != null}, setActionButton: ${setActionButton != null})")
 
         while (true) {
             val socket = server.accept()
@@ -96,6 +97,12 @@ object InputServer {
         }
         setDisplay = try {
             InputEvent::class.java.getMethod("setDisplayId", int)
+        } catch (_: Throwable) {
+            null
+        }
+        // Hidden API: needed so right-click (context click) reaches apps as a button press.
+        setActionButton = try {
+            MotionEvent::class.java.getMethod("setActionButton", int)
         } catch (_: Throwable) {
             null
         }
@@ -222,7 +229,7 @@ object InputServer {
             Protocol.DEVICE_BASE + (p.generation and 0xFF), 0, p.source, 0
         )
         try {
-            if (p.actionButton != 0) ev.actionButton = p.actionButton
+            if (p.actionButton != 0) setActionButton?.invoke(ev, p.actionButton)
             setDisplay?.invoke(ev, 0)
             val r = if (withTarget) {
                 injectMethod.invoke(inputManager, ev, 0, -1)
