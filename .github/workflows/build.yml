@@ -51,8 +51,19 @@ jobs:
         with:
           gradle-version: "8.10.2"
 
+      - name: Fixed signing key (optional)
+        env:
+          HC_KEYSTORE_B64: ${{ secrets.HC_KEYSTORE_B64 }}
+        run: |
+          if [ -n "$HC_KEYSTORE_B64" ]; then
+            echo "$HC_KEYSTORE_B64" | base64 -d > app/hybridcursor.keystore
+            echo "Using the fixed signing key."
+          else
+            echo "No signing secret set: using the default debug key."
+          fi
+
       - name: Build the APK
-        run: gradle --no-daemon assembleDebug
+        run: gradle --no-daemon assembleDebug -PhcVersionCode=${{ github.run_number }}
 
       - name: Name the APK
         run: cp app/build/outputs/apk/debug/app-debug.apk HybridCursor.apk
@@ -69,5 +80,5 @@ jobs:
           gh release delete latest --yes --cleanup-tag || true
           gh release create latest HybridCursor.apk \
             --title "Hybrid Cursor (latest build)" \
-            --notes "Debug-signed arm64 APK built from commit $GITHUB_SHA." \
+            --notes "arm64 APK built from commit $GITHUB_SHA. Signed with the fixed Hybrid Cursor key when the repository secret is set." \
             --target "$GITHUB_SHA"

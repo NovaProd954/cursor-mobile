@@ -11,13 +11,31 @@ android {
         applicationId = "com.nova.cursor"
         minSdk = 28
         targetSdk = 34
-        versionCode = 1
-        versionName = "0.1.0"
+        // CI passes the run number so every build can be installed over the previous one.
+        val vc = (project.findProperty("hcVersionCode") as String?)?.toIntOrNull() ?: 1
+        versionCode = vc
+        versionName = "0.3.$vc"
         ndk { abiFilters += "arm64-v8a" }
+    }
+
+    // Optional fixed key: when app/hybridcursor.keystore exists (CI writes it from a repository
+    // secret) every build is signed with it, so a new APK installs over the old one. Without it the
+    // default debug key is used and every build has a different signature.
+    val hybridKeystore = file("hybridcursor.keystore")
+    if (hybridKeystore.exists()) {
+        signingConfigs {
+            create("hybrid") {
+                storeFile = hybridKeystore
+                storePassword = "hybridcursor"
+                keyAlias = "hybridcursor"
+                keyPassword = "hybridcursor"
+            }
+        }
     }
 
     buildTypes {
         getByName("debug") {
+            if (hybridKeystore.exists()) signingConfig = signingConfigs.getByName("hybrid")
             isDebuggable = false
             isMinifyEnabled = false
         }

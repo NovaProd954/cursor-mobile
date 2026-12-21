@@ -20,6 +20,10 @@ object Prefs {
     fun smooth(c: Context) = sp(c).getBoolean("smooth", true)
     fun setSmooth(c: Context, v: Boolean) = sp(c).edit().putBoolean("smooth", v).apply()
 
+    /** True once this device has been paired with (or connected to) this tablet's Wireless debugging. */
+    fun paired(c: Context) = sp(c).getBoolean("paired", false)
+    fun setPaired(c: Context, v: Boolean) = sp(c).edit().putBoolean("paired", v).apply()
+
     /** Loopback port of our input server; random on first use, then kept. */
     fun serverPort(c: Context): Int {
         val s = sp(c)

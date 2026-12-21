@@ -3,9 +3,7 @@ package com.nova.cursor
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
-import android.os.Parcel
 import android.os.SystemClock
-import android.view.MotionEvent
 import com.nova.cursor.server.Protocol
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
@@ -22,14 +20,23 @@ object InputClient {
     @Volatile var statusText = "not connected"
         private set
 
-    private class Frame(val uid: Int, val bytes: ByteArray)
+    /** The server answered 5 events in a row with a failure: injection does not work on this device. */
+    @Volatile var rejected = false
+        private set
+    @Volatile var lastError = ""
+        private set
+    @Volatile var okCount = 0L
+        private set
+    @Volatile var failCount = 0L
+        private set
 
-    private val POISON = Frame(-1, ByteArray(0))
-    private val QUIT = Frame(-2, ByteArray(0))
+    // Sentinels, compared by identity.
+    private val POISON = ByteArray(0)
+    private val QUIT = ByteArray(0)
 
     private val lock = Any()
     private var socket: Socket? = null
-    private var queue = LinkedBlockingQueue<Frame>(512)
+    private var queue = LinkedBlockingQueue<ByteArray>(512)
     @Volatile private var nacks = 0
     @Volatile private var connecting = false
     @Volatile private var lastAttempt = 0L
@@ -52,12 +59,12 @@ object InputClient {
             s.soTimeout = 2000
             if (inp.readByte().toInt() != 1) {
                 s.close()
-                statusText = "server refused the token"
+                statusText = "server refused the handshake (older version?)"
                 return@synchronized false
             }
             s.soTimeout = 0
 
-            val q = LinkedBlockingQueue<Frame>(512)
+            val q = LinkedBlockingQueue<ByteArray>(512)
             queue = q
             socket = s
             nacks = 0
@@ -88,17 +95,16 @@ object InputClient {
         }.start()
     }
 
-    /** Queues one event for injection into the window of [uid]. False if not connected or overloaded. */
-    fun inject(ev: MotionEvent, uid: Int): Boolean {
+    /** Queues one encoded [com.nova.cursor.server.Wire] frame. False if not connected or overloaded. */
+    fun send(frame: ByteArray): Boolean {
         if (!ready) return false
-        val p = Parcel.obtain()
-        val bytes = try {
-            ev.writeToParcel(p, 0)
-            p.marshall()
-        } finally {
-            p.recycle()
-        }
-        return queue.offer(Frame(uid, bytes))
+        return queue.offer(frame)
+    }
+
+    fun clearRejected() {
+        rejected = false
+        lastError = ""
+        nacks = 0
     }
 
     /** Asks the server to exit. */
@@ -106,7 +112,7 @@ object InputClient {
         if (ready) queue.offer(QUIT)
     }
 
-    private fun startThreads(s: Socket, q: LinkedBlockingQueue<Frame>, out: DataOutputStream, inp: DataInputStream) {
+    private fun startThreads(s: Socket, q: LinkedBlockingQueue<ByteArray>, out: DataOutputStream, inp: DataInputStream) {
         Thread({
             try {
                 while (true) {
@@ -119,9 +125,8 @@ object InputClient {
                         break
                     }
                     out.writeByte(Protocol.CMD_EVENT)
-                    out.writeInt(f.uid)
-                    out.writeInt(f.bytes.size)
-                    out.write(f.bytes)
+                    out.writeInt(f.size)
+                    out.write(f)
                     out.flush()
                 }
             } catch (t: Throwable) {
@@ -133,10 +138,20 @@ object InputClient {
             try {
                 while (true) {
                     val ack = inp.readByte().toInt()
-                    if (ack == 1) {
+                    if (ack == Protocol.ACK_OK) {
                         nacks = 0
-                    } else if (++nacks >= 5) {
-                        dropped(s, "the server rejects injected events")
+                        okCount++
+                        continue
+                    }
+                    failCount++
+                    lastError = when (ack) {
+                        Protocol.ACK_ERROR -> inp.readUTF()
+                        Protocol.ACK_REFUSED -> "Android refused the event"
+                        else -> "malformed frame"
+                    }
+                    if (++nacks >= 5) {
+                        rejected = true
+                        dropped(s, "the server cannot inject events: $lastError")
                         break
                     }
                 }

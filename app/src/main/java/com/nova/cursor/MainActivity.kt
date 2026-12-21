@@ -39,6 +39,7 @@ class MainActivity : Activity() {
         override fun run() {
             CursorService.instance?.refresh()
             InputClient.tryConnectAsync(this@MainActivity)
+            if (!InputClient.ready) ServerLauncher.autoStartAsync(this@MainActivity)
             update()
             ui.postDelayed(this, 1000)
         }
@@ -129,7 +130,10 @@ class MainActivity : Activity() {
         col.addView(pairCode)
         col.addView(button("Pair") { pair() })
 
-        col.addView(label("3. Every time after a reboot: with Wireless debugging on, tap the button below."))
+        col.addView(label(
+            "3. After a reboot or an app update the app restarts the input server by itself when Wireless " +
+                "debugging is on (give it about 10 seconds). If it does not, enter the connection port and tap the button below."
+        ))
         connectPort = numberField("Connection port (shown under Wireless debugging)")
         col.addView(connectPort)
         col.addView(button("Connect and start input server") { startServer() })
@@ -189,6 +193,7 @@ class MainActivity : Activity() {
         Thread {
             val msg = try {
                 if (AppAdb.get(app).pair("127.0.0.1", port, code)) {
+                    Prefs.setPaired(app, true)
                     "Paired. Now tap \"Connect and start input server\"."
                 } else {
                     "Pairing was refused. Check the code, and keep the pairing dialog open."
@@ -218,6 +223,12 @@ class MainActivity : Activity() {
         }.start()
     }
 
+    private fun versionText(): String = try {
+        packageManager.getPackageInfo(packageName, 0).versionName ?: "?"
+    } catch (_: Throwable) {
+        "?"
+    }
+
     private fun accessibilityOn(): Boolean {
         val me = ComponentName(this, CursorService::class.java).flattenToString()
         val list = Settings.Secure.getString(contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES) ?: ""
@@ -231,7 +242,10 @@ class MainActivity : Activity() {
             appendLine("Input server: " + if (InputClient.ready) "running" else InputClient.statusText)
             appendLine("Mouse: " + (MouseTracker.mouseName ?: "none detected"))
             appendLine("Bluetooth: " + MouseTracker.bluetoothText)
-            append("Cursor: " + CursorService.status)
+            appendLine("Cursor: " + CursorService.status)
+            CursorService.instance?.let { appendLine("Relay: " + it.statsLine()) }
+            if (!InputClient.ready && ServerLauncher.autoText.isNotEmpty()) appendLine(ServerLauncher.autoText)
+            append("Android: API ${Build.VERSION.SDK_INT}, app ${versionText()}")
         }
     }
 }

@@ -2,24 +2,33 @@ package com.nova.cursor
 
 import android.accessibilityservice.AccessibilityService
 import android.graphics.PixelFormat
-import android.graphics.Rect
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.view.Gravity
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
-import android.view.accessibility.AccessibilityWindowInfo
+import com.nova.cursor.server.Protocol
+import com.nova.cursor.server.Wire
 
 /**
  * Hosts the overlay. While active, the overlay sits on top of everything, hides the system
- * pointer and draws our cursor. Every mouse/touch event it receives is re-injected (through
- * our own input server) into the topmost app window under the pointer, so apps keep working normally.
+ * pointer and draws our cursor. It cannot let clicks through by itself, so a click works like this:
  *
- * Safety: the overlay is only shown when enabled + a mouse is connected + the input server is running + the
- * Hybrid Cursor app itself is not in front. Volume up + volume down together stops it.
+ *  1. The overlay receives the press (and the rest of the gesture).
+ *  2. It immediately becomes non-touchable, so Android routes input past it.
+ *  3. After a short delay (the time Android needs to apply that) the gesture is injected through
+ *     our input server, which lands it in the app under the pointer.
+ *  4. Shortly after the release the overlay becomes touchable again and keeps tracking the pointer.
+ *
+ * Injected events carry a marker device id. If one ever comes back to the overlay (the delay was
+ * too short) it is recognised, the delay is increased and the gesture is sent again.
+ *
+ * Safety: the overlay is only shown when enabled + a mouse is connected + the input server is
+ * running + the Hybrid Cursor app itself is not in front. Volume up + volume down together stops it.
  */
 class CursorService : AccessibilityService() {
 
@@ -29,21 +38,42 @@ class CursorService : AccessibilityService() {
         /** Set by MainActivity so the overlay never covers the app's own controls. */
         @Volatile var appInFront: Boolean = false
 
-        private const val NO_TARGET = -1
-        private const val OWN = -2
+        private const val START_DELAY_MS = 50L
+        private const val MAX_DELAY_MS = 320L
+        private const val MOUSE_HOLD_MS = 90L
+        private const val FINGER_HOLD_MS = 700L
+        private const val SCROLL_HOLD_MS = 300L
+        private const val QUIET_MS = 350L
+        private const val MAX_FRAMES = 400
     }
 
     private lateinit var wm: WindowManager
     private var overlay: OverlayView? = null
+    private var overlayLp: WindowManager.LayoutParams? = null
     private var stopped: String? = null
 
-    private val uidCache = HashMap<Int, Int>()
-    private var lastLookup = 0L
-    private var lastUid = NO_TARGET
-    private var gestureUid = NO_TARGET
-    private var gestureActive = false
+    // Pass-through state.
+    private var passRequested = false
+    private var readyAt = 0L
+    private var delayMs = START_DELAY_MS
+    private var gen = 0
+    private var gestureOpen = false
+    private var gestureFinger = false
+    private var injectedDown = false
+    private var liveConfirmed = false
+    private val pending = ArrayList<ByteArray>()
+    private val gestureFrames = ArrayList<ByteArray>()
+    private var lastSource = 0
+    private var lastTool = MotionEvent.TOOL_TYPE_MOUSE
+    private var lastX = 0f
+    private var lastY = 0f
+
     private var failures = 0
-    private val sent = ArrayDeque<Long>()
+    private var loopStreak = 0
+    private var gestures = 0
+    private var scrolls = 0
+    private var looped = 0
+    private var truncated = 0
     private val volDown = BooleanArray(2)
 
     private val handler = Handler(Looper.getMainLooper())
@@ -51,6 +81,35 @@ class CursorService : AccessibilityService() {
         override fun run() {
             refresh()
             handler.postDelayed(this, 2000)
+        }
+    }
+
+    private val flushTask = Runnable {
+        if (pending.isNotEmpty()) {
+            val list = ArrayList(pending)
+            pending.clear()
+            for (f in list) sendNow(f)
+        }
+    }
+
+    private val releaseTask = Runnable {
+        if (gestureOpen || pending.isNotEmpty()) {
+            holdPass(MOUSE_HOLD_MS)
+        } else {
+            passRequested = false
+            setTouchable(true)
+        }
+    }
+
+    /** A press whose follow-up events stopped arriving: end it so no button stays pressed. */
+    private val quietTask = Runnable {
+        if (gestureOpen) {
+            truncated++
+            enqueue(
+                Wire.encodeSimple(gen, MotionEvent.ACTION_UP, lastSource, lastTool, lastX, lastY),
+                SystemClock.uptimeMillis()
+            )
+            endGesture()
         }
     }
 
@@ -63,13 +122,7 @@ class CursorService : AccessibilityService() {
         handler.postDelayed(tick, 2000)
     }
 
-    override fun onAccessibilityEvent(event: AccessibilityEvent) {
-        if (event.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED ||
-            event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
-        ) {
-            uidCache.clear()
-        }
-    }
+    override fun onAccessibilityEvent(event: AccessibilityEvent) {}
 
     override fun onInterrupt() {}
 
@@ -90,8 +143,13 @@ class CursorService : AccessibilityService() {
         stopped?.let { removeOverlay(); status = it; return }
         if (MouseTracker.mouseName == null) { removeOverlay(); status = "waiting for a mouse"; return }
         if (appInFront) { removeOverlay(); status = "paused while this app is open"; return }
+        if (InputClient.rejected) {
+            stopWith("stopped: the input server cannot inject events (${InputClient.lastError})")
+            return
+        }
         if (!InputClient.ready) {
             InputClient.tryConnectAsync(this)
+            ServerLauncher.autoStartAsync(this)
             removeOverlay()
             status = "needs the input server (${InputClient.statusText})"
             return
@@ -104,6 +162,8 @@ class CursorService : AccessibilityService() {
     fun rearm() {
         stopped = null
         failures = 0
+        loopStreak = 0
+        InputClient.clearRejected()
         refresh()
     }
 
@@ -111,6 +171,13 @@ class CursorService : AccessibilityService() {
     fun reload() {
         overlay?.rebuild()
     }
+
+    /** One line of counters for the main screen. */
+    fun statsLine(): String =
+        "clicks/drags $gestures, wheel $scrolls, bounced back $looped, cut short $truncated, " +
+            "delay $delayMs ms, live=$liveConfirmed, server ok ${InputClient.okCount} " +
+            "fail ${InputClient.failCount}" +
+            if (InputClient.lastError.isNotEmpty()) " (${InputClient.lastError})" else ""
 
     private fun stopWith(msg: String) {
         stopped = msg
@@ -129,7 +196,7 @@ class CursorService : AccessibilityService() {
                 WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
             PixelFormat.TRANSLUCENT
         )
-        lp.gravity = android.view.Gravity.TOP or android.view.Gravity.START
+        lp.gravity = Gravity.TOP or Gravity.START
         if (Build.VERSION.SDK_INT >= 30) {
             lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
         } else {
@@ -139,6 +206,8 @@ class CursorService : AccessibilityService() {
         try {
             wm.addView(v, lp)
             overlay = v
+            overlayLp = lp
+            passRequested = false
         } catch (t: Throwable) {
             stopWith("overlay failed: ${t.javaClass.simpleName}")
         }
@@ -146,9 +215,30 @@ class CursorService : AccessibilityService() {
 
     private fun removeOverlay() {
         val v = overlay ?: return
+        if (gestureOpen && injectedDown) {
+            InputClient.send(Wire.encodeSimple(gen, MotionEvent.ACTION_CANCEL, lastSource, lastTool, lastX, lastY))
+        }
+        handler.removeCallbacks(flushTask)
+        handler.removeCallbacks(releaseTask)
+        handler.removeCallbacks(quietTask)
+        pending.clear()
+        gestureOpen = false
+        injectedDown = false
+        passRequested = false
         overlay = null
+        overlayLp = null
         try { wm.removeView(v) } catch (_: Throwable) {}
-        gestureActive = false
+    }
+
+    private fun setTouchable(touchable: Boolean) {
+        val v = overlay ?: return
+        val lp = overlayLp ?: return
+        lp.flags = if (touchable) {
+            lp.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+        } else {
+            lp.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+        }
+        try { wm.updateViewLayout(v, lp) } catch (_: Throwable) {}
     }
 
     override fun onKeyEvent(event: KeyEvent): Boolean {
@@ -169,83 +259,139 @@ class CursorService : AccessibilityService() {
     // ----------------------------------------------------------- event relay --
 
     fun onOverlayEvent(view: OverlayView, e: MotionEvent) {
-        // Loopback guard: if Android ever delivers an event we injected back to our own
-        // overlay, UID targeting is not working. Stop at once instead of looping.
-        if (sent.contains(sig(e))) {
-            stopWith("stopped: Android ignored UID targeting (loopback)")
+        if (Protocol.isInjected(e.deviceId)) {
+            onBounce(e)
             return
         }
-        if (e.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE) view.track(e)
-        forward(e)
-    }
-
-    private fun sig(e: MotionEvent): Long {
-        var h = e.eventTime
-        h = h * 31 + e.actionMasked
-        h = h * 31 + e.rawX.toRawBits()
-        h = h * 31 + e.rawY.toRawBits()
-        return h
-    }
-
-    private fun forward(e: MotionEvent) {
-        val a = e.actionMasked
-        val uid: Int
-        if (a == MotionEvent.ACTION_DOWN) {
-            gestureUid = uidAt(e.rawX, e.rawY, true)
-            gestureActive = true
-            uid = gestureUid
-        } else if (gestureActive) {
-            uid = gestureUid
-        } else {
-            uid = uidAt(e.rawX, e.rawY, false)
+        val mouse = e.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE
+        if (mouse) view.track(e)
+        when (e.actionMasked) {
+            MotionEvent.ACTION_HOVER_ENTER,
+            MotionEvent.ACTION_HOVER_MOVE,
+            MotionEvent.ACTION_HOVER_EXIT -> return
         }
-        if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL) gestureActive = false
-        if (uid < 0) return
+        relay(e, mouse)
+    }
 
+    private fun relay(e: MotionEvent, mouse: Boolean) {
         if (!InputClient.ready) {
             refresh()
             return
         }
-        val copy = MotionEvent.obtain(e)
-        sent.addLast(sig(copy))
-        if (sent.size > 32) sent.removeFirst()
-        val ok = InputClient.inject(copy, uid)
-        copy.recycle()
-        if (ok) {
+        val m = e.actionMasked
+        val now = SystemClock.uptimeMillis()
+        when (m) {
+            MotionEvent.ACTION_DOWN -> beginGesture(!mouse, now)
+            MotionEvent.ACTION_SCROLL -> {
+                scrolls++
+                if (!gestureOpen) {
+                    if (!passRequested) gestureFrames.clear()
+                    ensurePass(now)
+                }
+            }
+            else -> if (!gestureOpen) return
+        }
+
+        lastSource = e.source
+        lastTool = e.getToolType(0)
+        lastX = e.rawX
+        lastY = e.rawY
+
+        val frame = Wire.encode(e, gen)
+        if (gestureFrames.size < MAX_FRAMES) gestureFrames.add(frame)
+        // An event of this gesture that reaches us after the overlay became non-touchable shows
+        // that Android keeps routing the rest of a gesture to the window that got its start.
+        if (gestureOpen && m != MotionEvent.ACTION_DOWN && injectedDown) liveConfirmed = true
+        enqueue(frame, now)
+
+        when (m) {
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> endGesture()
+            MotionEvent.ACTION_SCROLL -> if (!gestureOpen) holdPass(SCROLL_HOLD_MS)
+            else -> armQuiet()
+        }
+    }
+
+    private fun beginGesture(finger: Boolean, now: Long) {
+        gestureOpen = true
+        gestureFinger = finger
+        injectedDown = false
+        gestureFrames.clear()
+        gestures++
+        ensurePass(now)
+    }
+
+    private fun endGesture() {
+        gestureOpen = false
+        injectedDown = false
+        handler.removeCallbacks(quietTask)
+        holdPass(if (gestureFinger) FINGER_HOLD_MS else MOUSE_HOLD_MS)
+        val seen = looped
+        handler.postDelayed({ if (looped == seen) loopStreak = 0 }, 500L)
+    }
+
+    private fun armQuiet() {
+        if (liveConfirmed) return
+        handler.removeCallbacks(quietTask)
+        handler.postDelayed(quietTask, QUIET_MS)
+    }
+
+    /** Makes the overlay non-touchable; [readyAt] is when that is expected to be in effect. */
+    private fun ensurePass(now: Long) {
+        handler.removeCallbacks(releaseTask)
+        if (!passRequested) {
+            passRequested = true
+            readyAt = now + delayMs
+            setTouchable(false)
+        }
+    }
+
+    private fun holdPass(ms: Long) {
+        handler.removeCallbacks(releaseTask)
+        handler.postDelayed(releaseTask, ms)
+    }
+
+    private fun enqueue(frame: ByteArray, now: Long) {
+        if (passRequested && now >= readyAt && pending.isEmpty()) {
+            sendNow(frame)
+        } else {
+            pending.add(frame)
+            handler.removeCallbacks(flushTask)
+            handler.postDelayed(flushTask, maxOf(0L, readyAt - now))
+        }
+    }
+
+    private fun sendNow(frame: ByteArray) {
+        if ((Wire.action(frame) and MotionEvent.ACTION_MASK) == MotionEvent.ACTION_DOWN) injectedDown = true
+        if (InputClient.send(frame)) {
             failures = 0
         } else if (++failures >= 5) {
             stopWith("stopped: input injection keeps failing")
         }
     }
 
-    /** UID of the topmost window under the point, skipping our own overlay. */
-    private fun uidAt(x: Float, y: Float, force: Boolean): Int {
+    /**
+     * An event we injected came back to the overlay: it was still touchable when the event was
+     * dispatched. Wait longer from now on and send this gesture again.
+     */
+    private fun onBounce(e: MotionEvent) {
+        if (Protocol.generationOf(e.deviceId) != (gen and 0xFF)) return // left over from before the last adjustment
         val now = SystemClock.uptimeMillis()
-        if (!force && now - lastLookup < 120) return lastUid
-        lastLookup = now
-
-        val ws = try { windows } catch (t: Throwable) { return lastUid }
-        val r = Rect()
-        var found = NO_TARGET
-        for (w in ws.sortedByDescending { it.layer }) {
-            if (w.type == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY) continue
-            w.getBoundsInScreen(r)
-            if (!r.contains(x.toInt(), y.toInt())) continue
-            var uid = uidCache[w.id]
-            if (uid == null) {
-                val pkg = try { w.root?.packageName?.toString() } catch (t: Throwable) { null }
-                if (pkg == null) continue
-                uid = if (pkg == packageName) {
-                    OWN
-                } else {
-                    try { packageManager.getApplicationInfo(pkg, 0).uid } catch (t: Throwable) { continue }
-                }
-                uidCache[w.id] = uid
-            }
-            found = uid
-            break
+        looped++
+        loopStreak++
+        gen = (gen + 1) and 0xFF
+        delayMs = minOf(MAX_DELAY_MS, delayMs + 40L)
+        if (loopStreak >= 8) {
+            stopWith("stopped: Android keeps sending injected clicks back to the overlay")
+            return
         }
-        lastUid = found
-        return found
+        pending.clear()
+        for (f in gestureFrames) pending.add(Wire.withGeneration(f, gen))
+        injectedDown = false
+        setTouchable(false)
+        passRequested = true
+        readyAt = now + delayMs
+        if (!gestureOpen) holdPass(delayMs + 200L)
+        handler.removeCallbacks(flushTask)
+        handler.postDelayed(flushTask, delayMs)
     }
 }
